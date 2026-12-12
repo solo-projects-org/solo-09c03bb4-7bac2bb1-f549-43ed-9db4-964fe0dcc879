@@ -584,6 +584,84 @@ class Coordinator {
   }
 
   /**
+   * Immutable snapshot for a streaming forward response.
+   *
+   * The returned plan pins the version, the union statistics and the exact
+   * ordered list of steps (and their storage) at the moment of the call, so
+   * an HTTP handler can serialise y/dx incrementally while concurrent writes
+   * or withdrawals mutate the coordinator.  No per-item output is allocated
+   * here: the caller walks `plan.steps[i].step` and computes each item with
+   * `plan.item(i, j)` on demand.
+   */
+  forwardPlan(options = {}) {
+    const stats = this._statsNow();
+    const only = options.stepId !== undefined ? normalizeId(options.stepId) : null;
+    const includeItems =
+      options.includeItems !== undefined ? options.includeItems : only !== null;
+    if (only !== null && !this.steps.has(only)) {
+      throw new ValidationError(`step ${only} not found`);
+    }
+    if (includeItems && only === null && this._pendingValues > this.maxPendingValues) {
+      throw new LimitError(
+        `full forward would return ${this._pendingValues} values; request a single step_id instead`,
+      );
+    }
+    const version = this.version;
+    const dim = this.dim;
+    const gamma = this.gamma;
+    const beta = this.beta;
+    const steps = [];
+    for (const step of this.steps.values()) {
+      if (only !== null && step.id !== only) continue;
+      steps.push({
+        id: step.id,
+        count: step.count,
+        n_valid: step.local.n,
+        step,
+      });
+    }
+
+    const y = new Float64Array(dim);
+    const dx = new Float64Array(dim);
+
+    /** Compute one item's y/dx into the given output vectors (reused). */
+    function item(step, i, outY, outDx) {
+      const mask = step.masks[i];
+      if (mask === 0 || stats.M === 0) {
+        outY.fill(0);
+        outDx.fill(0);
+        return mask;
+      }
+      for (let c = 0; c < dim; c++) {
+        const x = step.xs[i * dim + c];
+        const g = step.gs[i * dim + c];
+        const xc = centered(x, stats.muH[c], stats.muL[c]);
+        const z = xc / stats.sigma[c];
+        outY[c] = gamma[c] * z + beta[c];
+        outDx[c] = (gamma[c] / (stats.M * stats.sigma[c])) * (g - stats.gbar[c] - z * stats.gzbar[c]);
+      }
+      return mask;
+    }
+
+    return {
+      version,
+      M: stats.M,
+      dim,
+      includeItems,
+      // Union summary, materialised once (O(dim)).
+      mu: Array.from(stats.muH, (h, c) => h + stats.muL[c]),
+      sigma2: vectorToArray(stats.sigma2),
+      sigma: vectorToArray(stats.sigma),
+      dgamma: vectorToArray(stats.dgamma),
+      dbeta: vectorToArray(stats.dbeta),
+      steps,
+      scratchY: y,
+      scratchDx: dx,
+      item,
+    };
+  }
+
+  /**
    * Forward/backward over pending steps.  With `stepId`, only that batch's
    * y/dx are produced (memory O(size of that batch)).  Without it, every
    * pending step's y/dx plus the union summary is returned.

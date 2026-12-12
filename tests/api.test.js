@@ -107,6 +107,120 @@ function request(port, method, path, body) {
     assert.deepStrictEqual(ok.body.v, [2.5]);
   });
 
+  await test('streamed forward is byte-identical to the JSON interface', async () => {
+    // Dedicated dim-3 server so this scenario is independent of the others.
+    const c = new Coordinator({ dim: 3, eps: 1, alpha: 0.5 });
+    const own = createServer(c);
+    await new Promise((resolve) => own.listen(0, '127.0.0.1', resolve));
+    const ownPort = own.address().port;
+    const call2 = (method, path, body) => request(ownPort, method, path, body);
+    for (let s = 0; s < 30; s++) {
+      await call2('POST', '/v1/steps', {
+        id: 's' + s,
+        items: [
+          { x: [s, s + 1, s * 0.5], g: [1, -1, 2] },
+          { x: [s + 2, s + 3, s * 0.25], g: [0.5, 2, -3], mask: s % 5 === 0 ? 0 : 1 },
+        ],
+      });
+    }
+    const expected = JSON.stringify(c.forward({ includeItems: true }));
+    const r = await call2('POST', '/v1/forward', { include_items: true });
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(r.text, expected);
+    const body = JSON.parse(r.text);
+    assert.deepStrictEqual(body.steps.map((s) => s.id), c.forward().steps.map((s) => s.id));
+    assert.deepStrictEqual(body.steps[0].items[1], { mask: 0, y: [0, 0, 0], dx: [0, 0, 0] });
+    own.close();
+  });
+
+  await test('streamed forward honours backpressure and survives a client abort', async () => {
+    // Dedicated process-internal server so the abort never affects the
+    // sequential scenarios below.
+    const own = createServer(new Coordinator({ dim: 1, eps: 1, alpha: 0.5 }));
+    await new Promise((resolve) => own.listen(0, '127.0.0.1', resolve));
+    const ownPort = own.address().port;
+    const call2 = (method, path, body) => request(ownPort, method, path, body);
+    for (let s = 0; s < 200; s++) {
+      await call2('POST', '/v1/steps', {
+        id: 'b' + s,
+        items: [{ x: s, g: 1 }, { x: s + 1, g: -1 }],
+      });
+    }
+    // Start reading, then hang up mid-body: the handler must keep serving.
+    await new Promise((resolve) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: ownPort,
+          path: '/v1/forward',
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+        },
+        (res) => {
+          res.once('data', () => {
+            req.destroy();
+            resolve();
+          });
+        },
+      );
+      req.on('error', () => resolve());
+      req.end(JSON.stringify({ include_items: true }));
+    });
+    await new Promise((res) => setTimeout(res, 30));
+    assert.strictEqual((await call2('GET', '/healthz')).body.ok, true);
+    assert.strictEqual((await call2('POST', '/v1/forward', { step_id: 'b0' })).status, 200);
+    // And the full response is still correct after the aborted one.
+    const full = await call2('POST', '/v1/forward', { include_items: true });
+    assert.strictEqual(full.status, 200);
+    assert.strictEqual(full.body.steps.length, 200);
+    own.close();
+  });
+
+  await test('forward snapshot pins version, batch and order across a commit', async () => {
+    const own = createServer(new Coordinator({ dim: 1, eps: 1, alpha: 0.5 }));
+    await new Promise((resolve) => own.listen(0, '127.0.0.1', resolve));
+    const ownPort = own.address().port;
+    const call2 = (method, path, body) => request(ownPort, method, path, body);
+    await call2('POST', '/v1/slices', { id: 'v', x: 0, t: 0 });
+    for (const id of ['x', 'y', 'z']) {
+      await call2('POST', '/v1/steps', {
+        id,
+        items: [{ x: 1, g: 1 }, { x: 2, g: 2 }, { x: 3, g: 3 }],
+      });
+    }
+    // Capture one batch's streamed response while a commit transitions the
+    // coordinator underneath it: the snapshot must still report version 1.
+    const got = await new Promise((resolve, reject) => {
+      const body = JSON.stringify({ include_items: true, step_id: 'x' });
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: ownPort,
+          path: '/v1/forward',
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        },
+      );
+      req.on('error', reject);
+      req.end(body);
+      // Commit as soon as the request is in flight.
+      setImmediate(() => {
+        call2('POST', '/v1/commit', { eta: 0.1, delta: Number.MAX_VALUE }).catch(reject);
+      });
+    });
+    const snapshot = JSON.parse(got);
+    assert.strictEqual(snapshot.version, 1);
+    assert.deepStrictEqual(snapshot.steps.map((s) => s.id), ['x']);
+    assert.deepStrictEqual((await call2('GET', '/v1/state')).body.pending_steps, []);
+    assert.strictEqual((await call2('GET', '/v1/state')).body.version, 2);
+    own.close();
+  });
+
   await test('inference returns committed statistics', async () => {
     const r = await call('POST', '/v1/infer', { x: 0 });
     const expected = -1.5 / Math.sqrt(3.5) - 1;

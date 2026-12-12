@@ -181,6 +181,147 @@ function parseJson(buf) {
 }
 
 /**
+ * Write a `forward` response as a sequence of small JSON chunks.
+ *
+ * The usual implementation would `JSON.stringify` the whole result, which
+ * turns a 6.6 MiB payload into a 13.2 MiB string *plus* a `Buffer.from`
+ * copy of the same size — a ~2x spike on top of the 6.6 MiB of doubles.
+ * Streaming lets each chunk die as soon as the socket has it, and per-item
+ * y/dx are written straight from small reusable scratch vectors instead of
+ * allocating an Array per item.  Chunked transfer encodes responsibility for
+ * framing; the bytes on the wire are still one well-formed JSON document,
+ * identical to what `JSON.stringify` would have produced.
+ *
+ * Backpressure is honoured (`write` returning false pauses the generator
+ * until the socket drains), so a slow client cannot force the whole payload
+ * into our memory — or the kernel's — at once.
+ */
+async function sendForwardStream(req, res, plan) {
+  // Note: a POST's readable side counts as "destroyed" once the request body
+  // has been fully consumed, so only the response's own state is meaningful.
+  if (res.destroyed) return;
+  // A client may vanish mid-stream; swallow the socket error so it never
+  // surfaces as an unhandled 'error' event.  The other card's response is
+  // unaffected: it has its own socket and its own snapshot.
+  res.on('error', () => {});
+
+  res.writeHead(200, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    // Chunked transfer: no content-length, so a client that aborts simply
+    // stops reading; nothing is buffered server-side.
+    'transfer-encoding': 'chunked',
+  });
+
+  const CHUNK = 32 * 1024;
+  let pending = 0;
+  let tail = '';
+
+  /**
+   * Emit one textual fragment without building a whole-response buffer.
+   *
+   * Fragments join in a short-lived string (at most CHUNK characters), which
+   * is handed to the socket as a single Buffer and then dropped.  Items are
+   * emitted complete, so a fragment never splits a JSON token; the only
+   * boundary that needs care is the array comma, handled via `startsWithComma`.
+   */
+  function emit(pieces) {
+    const text = pieces.map(String).join('');
+    pending = 0;
+    if (res.destroyed) return false;
+    return res.write(Buffer.from(text, 'utf8'));
+  }
+
+  function waitDrain() {
+    return new Promise((resolve) => {
+      function done() {
+        res.removeListener('drain', done);
+        res.removeListener('close', done);
+        res.removeListener('error', done);
+        resolve();
+      }
+      res.once('drain', done);
+      res.once('close', done);
+      res.once('error', done);
+    });
+  }
+
+  const dim = plan.dim;
+  const y = plan.scratchY;
+  const dx = plan.scratchDx;
+  const vec = (arr) => '[' + arr.join(',') + ']';
+  const yJoin = Array.prototype.join;
+  const dxJoin = Array.prototype.join;
+
+  async function write(fn) {
+    // Emit once; if the socket's high-water mark was hit, wait before the
+    // next fragment so the payload never piles up in memory.
+    if (!fn()) {
+      if (res.destroyed) return;
+      await waitDrain();
+    }
+  }
+
+  // Union summary is small (O(dim)) exactly as before.
+  await write(() =>
+    emit([
+      '{"version":',
+      plan.version,
+      ',"M":',
+      plan.M,
+      ',"dim":',
+      dim,
+      ',"mu":',
+      vec(plan.mu),
+      ',"sigma2":',
+      vec(plan.sigma2),
+      ',"sigma":',
+      vec(plan.sigma),
+      ',"dgamma":',
+      vec(plan.dgamma),
+      ',"dbeta":',
+      vec(plan.dbeta),
+      ',"steps":[',
+    ]),
+  );
+  if (res.destroyed) return;
+
+  for (let s = 0; s < plan.steps.length; s++) {
+    if (res.destroyed) return;
+    const out = plan.steps[s];
+    let head = (s === 0 ? '' : ',') + '{"id":' + JSON.stringify(out.id);
+    head += ',"count":' + out.count + ',"n_valid":' + out.n_valid;
+    if (!plan.includeItems) {
+      await write(() => emit([head, ',"items":null}']));
+      continue;
+    }
+    await write(() => emit([head, ',"items":[']));
+    for (let i = 0; i < out.count; i++) {
+      if (res.destroyed) return;
+      const mask = plan.item(out.step, i, y, dx);
+      // Write from the reused scratch vectors; one fragment per item.
+      await write(() =>
+        emit([
+          i === 0 ? '' : ',',
+          '{"mask":',
+          mask,
+          ',"y":[',
+          yJoin.call(y, ','),
+          '],"dx":[',
+          dxJoin.call(dx, ','),
+          ']}',
+        ]),
+      );
+    }
+    await write(() => emit([']}']));
+  }
+
+  if (res.destroyed) return;
+  await write(() => emit([']}']));
+  if (!res.destroyed) res.end();
+}
+
+/**
  * Create the request handler around a coordinator.
  * @param {Coordinator} coordinator
  */
@@ -256,8 +397,15 @@ function createHandler(coordinator) {
         if (body.stepId !== undefined) options.stepId = body.stepId;
         if (body.include_items !== undefined) options.includeItems = !!body.include_items;
         if (body.includeItems !== undefined) options.includeItems = !!body.includeItems;
-        const result = coordinator.forward(options);
-        return send(res, 200, result);
+        let includeItems;
+        if (options.includeItems !== undefined) includeItems = options.includeItems;
+        else includeItems = options.stepId !== undefined;
+        if (includeItems) {
+          // Large, streamable response: pin a snapshot and write it chunk by
+          // chunk so no whole-result string/Buffer ever exists.
+          return await sendForwardStream(req, res, coordinator.forwardPlan(options));
+        }
+        return send(res, 200, coordinator.forward(options));
       }
 
       if (method === 'POST' && path === '/v1/commit') {
