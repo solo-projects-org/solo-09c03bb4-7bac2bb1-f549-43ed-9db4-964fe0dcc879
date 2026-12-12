@@ -1,0 +1,19 @@
+{
+  "name": "bn-coordinator",
+  "version": "1.0.0",
+  "description": "Cross-card synchronous BatchNorm coordinator with masked validation slices, atomic commits and exact, order-independent statistics",
+  "main": "app/server.js",
+  "private": true,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node --max-old-space-size=48 --max-semi-space-size=1 app/server.js",
+    "test": "node tests/core.test.js && node tests/api.test.js && node tests/perf.test.js",
+    "test:core": "node tests/core.test.js",
+    "test:api": "node tests/api.test.js",
+    "test:perf": "node tests/perf.test.js",
+    "bench": "node bench/mem.js"
+  },
+  "license": "MIT"
+}
